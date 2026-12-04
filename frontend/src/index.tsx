@@ -138,9 +138,11 @@ function ConfigurationPage() {
   );
 }
 
-export default class DiscordComponentEmbeds extends Extension {
+class DiscordComponentEmbeds extends Extension {
   constructor() {
     super();
     this.cardConfigurationPage = ConfigurationPage;
   }
 }
+
+export default new DiscordComponentEmbeds();
