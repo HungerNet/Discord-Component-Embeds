@@ -1,3 +1,3 @@
-package_name = "com.calagopus.discordcomponentembeds"
+package_name = "dev.hungernet.discordcomponentembeds"
 name = "Discord Component Embeds"
 panel_version = ">=1.2.10"

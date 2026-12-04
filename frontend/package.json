@@ -1,5 +1,5 @@
 {
-  "name": "com_calagopus_discordcomponentembeds",
+  "name": "dev_hungernet_discordcomponentembeds",
   "private": true,
   "dependencies": {
     "shared": "workspace:*"

@@ -1,9 +1,9 @@
 [package]
-name = "com_calagopus_discordcomponentembeds"
+name = "dev_hungernet_discordcomponentembeds"
 version = "0.1.0"
 edition = "2024"
 description = "Adds configurable Discord Component Embed metadata to the Calagopus panel root page."
-authors = ["Calagopus"]
+authors = ["HungerNet"]
 
 [dependencies]
 anyhow = { workspace = true }
