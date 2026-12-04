@@ -1,4 +1,4 @@
-use axum::{Json, body::Body, http::StatusCode, routing::get};
+use axum::{Json, body::Body, routing::get};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shared::{
