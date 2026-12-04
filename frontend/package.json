@@ -1,0 +1,9 @@
+{
+  "name": "com_calagopus_discordcomponentembeds",
+  "private": true,
+  "dependencies": {
+    "@mantine/core": "^9.8.2",
+    "react": "^19.3.1",
+    "shared": "workspace:*"
+  }
+}
