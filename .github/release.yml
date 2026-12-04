@@ -3,7 +3,7 @@ name: Versioned Release
 on:
   push:
     branches:
-      - master
+      - main
 
 permissions:
   contents: write
