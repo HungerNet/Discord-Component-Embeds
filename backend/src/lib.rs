@@ -19,6 +19,9 @@ use std::sync::Arc;
 
 const PACKAGE_NAME: &str = "com.calagopus.discordcomponentembeds";
 const MAX_DISCORD_PAYLOAD_BYTES: usize = 3_000;
+const MAX_DISCORD_COMPONENTS: usize = 40;
+const MAX_FIELDS: usize = 30;
+const MAX_TEXT_BLOCKS: usize = 30;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -27,6 +30,11 @@ struct EmbedSettings {
     description: String,
     accent_color: u32,
     image_url: String,
+    spoiler: bool,
+    text_blocks: Vec<EmbedTextBlock>,
+    fields: Vec<EmbedField>,
+    gallery_images: Vec<EmbedGalleryImage>,
+    footer: String,
     buttons: Vec<EmbedButton>,
 }
 
@@ -37,15 +45,43 @@ impl Default for EmbedSettings {
             description: "Manage your game servers from one place.".into(),
             accent_color: 0x5865F2,
             image_url: String::new(),
+            spoiler: false,
+            text_blocks: Vec::new(),
+            fields: Vec::new(),
+            gallery_images: Vec::new(),
+            footer: String::new(),
             buttons: Vec::new(),
         }
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct EmbedTextBlock {
+    content: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct EmbedField {
+    name: String,
+    value: String,
+    inline: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct EmbedGalleryImage {
+    url: String,
+    description: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 struct EmbedButton {
     label: String,
     url: String,
+    disabled: bool,
 }
 
 #[derive(Default)]
@@ -195,6 +231,38 @@ fn validate_settings(settings: &EmbedSettings) -> Result<(), &'static str> {
             "Image URL must be an absolute HTTP or HTTPS URL no longer than 2,048 characters.",
         );
     }
+    if settings.text_blocks.len() > MAX_TEXT_BLOCKS {
+        return Err("An embed can contain at most 30 custom text blocks.");
+    }
+    if settings.fields.len() > MAX_FIELDS {
+        return Err("An embed can contain at most 30 fields.");
+    }
+    if settings.gallery_images.len() > 10 {
+        return Err("A media gallery can contain at most 10 images.");
+    }
+    for block in &settings.text_blocks {
+        if block.content.chars().count() > 1_500 {
+            return Err("Each custom text block must not exceed 1,500 characters.");
+        }
+    }
+    for field in &settings.fields {
+        if field.name.chars().count() > 256 || field.value.chars().count() > 1_024 {
+            return Err("Field names must not exceed 256 characters and values 1,024 characters.");
+        }
+    }
+    for image in &settings.gallery_images {
+        if !is_http_url(&image.url) {
+            return Err(
+                "Gallery image URLs must be absolute HTTP or HTTPS URLs no longer than 2,048 characters.",
+            );
+        }
+        if image.description.chars().count() > 1_024 {
+            return Err("Gallery image descriptions must not exceed 1,024 characters.");
+        }
+    }
+    if settings.footer.chars().count() > 1_024 {
+        return Err("Footer text must not exceed 1,024 characters.");
+    }
     if settings.buttons.len() > 5 {
         return Err("A Discord action row can contain at most five buttons.");
     }
@@ -219,22 +287,60 @@ fn is_http_url(value: &str) -> bool {
 }
 
 fn build_payload(settings: &EmbedSettings) -> Result<String, &'static str> {
-    let text_display = json!({
+    let title_display = json!({
         "type": 10,
-        "content": format!("# {}\n{}", settings.title, settings.description),
+        "content": format!("# {}", settings.title),
     });
     let mut components: Vec<Value> = if settings.image_url.is_empty() {
-        vec![text_display]
+        vec![title_display]
     } else {
         vec![json!({
             "type": 9,
-            "components": [text_display],
+            "components": [title_display],
             "accessory": {
                 "type": 11,
                 "media": { "url": settings.image_url },
             },
         })]
     };
+
+    if !settings.description.trim().is_empty() {
+        components.push(json!({
+            "type": 10,
+            "content": settings.description,
+        }));
+    }
+
+    for block in &settings.text_blocks {
+        if !block.content.trim().is_empty() {
+            components.push(json!({
+                "type": 10,
+                "content": block.content,
+            }));
+        }
+    }
+
+    append_field_components(&settings.fields, &mut components);
+
+    if !settings.gallery_images.is_empty() {
+        components.push(json!({
+            "type": 12,
+            "items": settings.gallery_images.iter().map(|image| {
+                let mut item = json!({ "media": { "url": image.url } });
+                if !image.description.is_empty() {
+                    item["description"] = json!(image.description);
+                }
+                item
+            }).collect::<Vec<_>>(),
+        }));
+    }
+
+    if !settings.footer.trim().is_empty() {
+        components.push(json!({
+            "type": 10,
+            "content": format!("*{}*", settings.footer),
+        }));
+    }
 
     if !settings.buttons.is_empty() {
         components.push(json!({
@@ -244,14 +350,21 @@ fn build_payload(settings: &EmbedSettings) -> Result<String, &'static str> {
                 "style": 5,
                 "url": button.url,
                 "label": button.label,
+                "disabled": button.disabled,
             })).collect::<Vec<_>>(),
         }));
+    }
+
+    let component_count = 1 + components.iter().map(count_component_tree).sum::<usize>();
+    if component_count > MAX_DISCORD_COMPONENTS {
+        return Err("An embed can contain at most 40 components, including its Container.");
     }
 
     let payload = serde_json::to_string(&json!({
         "component": {
             "type": 17,
             "accent_color": settings.accent_color,
+            "spoiler": settings.spoiler,
             "components": components,
         }
     }))
@@ -265,6 +378,62 @@ fn build_payload(settings: &EmbedSettings) -> Result<String, &'static str> {
     }
 
     Ok(payload)
+}
+
+fn append_field_components(fields: &[EmbedField], components: &mut Vec<Value>) {
+    let mut inline_fields = Vec::new();
+
+    for field in fields {
+        if field.name.trim().is_empty() && field.value.trim().is_empty() {
+            continue;
+        }
+
+        let content = if field.name.trim().is_empty() {
+            field.value.clone()
+        } else if field.inline {
+            format!("**{}:** {}", field.name, field.value)
+        } else {
+            format!("**{}**\n{}", field.name, field.value)
+        };
+
+        if field.inline {
+            inline_fields.push(content);
+        } else {
+            flush_inline_fields(&mut inline_fields, components);
+            components.push(json!({
+                "type": 10,
+                "content": content,
+            }));
+        }
+    }
+
+    flush_inline_fields(&mut inline_fields, components);
+}
+
+fn flush_inline_fields(inline_fields: &mut Vec<String>, components: &mut Vec<Value>) {
+    if !inline_fields.is_empty() {
+        components.push(json!({
+            "type": 10,
+            "content": inline_fields.join("  |  "),
+        }));
+        inline_fields.clear();
+    }
+}
+
+fn count_component_tree(component: &Value) -> usize {
+    let nested_components = component
+        .get("components")
+        .and_then(Value::as_array)
+        .map_or(0, |components| {
+            components.iter().map(count_component_tree).sum()
+        });
+    let accessory = component.get("accessory").map_or(0, count_component_tree);
+    let gallery_items = component
+        .get("items")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+
+    1 + nested_components + accessory + gallery_items
 }
 
 fn component_embed_markup(settings: &EmbedSettings) -> Result<String, &'static str> {
@@ -290,9 +459,17 @@ fn decorate_index_html(
     replace_meta_content(&mut decorated, "meta-og-desc", &settings.description);
     replace_meta_content(&mut decorated, "meta-tw-title", &settings.title);
     replace_meta_content(&mut decorated, "meta-tw-desc", &settings.description);
-    if !settings.image_url.is_empty() {
-        replace_meta_content(&mut decorated, "meta-og-image", &settings.image_url);
-        replace_meta_content(&mut decorated, "meta-tw-image", &settings.image_url);
+    let preview_image = if !settings.image_url.is_empty() {
+        Some(settings.image_url.as_str())
+    } else {
+        settings
+            .gallery_images
+            .first()
+            .map(|image| image.url.as_str())
+    };
+    if let Some(preview_image) = preview_image {
+        replace_meta_content(&mut decorated, "meta-og-image", preview_image);
+        replace_meta_content(&mut decorated, "meta-tw-image", preview_image);
     }
 
     let nonce_meta = nonce
@@ -385,6 +562,70 @@ mod tests {
             ..EmbedSettings::default()
         };
         assert!(build_payload(&settings).unwrap().len() <= MAX_DISCORD_PAYLOAD_BYTES);
+    }
+
+    #[test]
+    fn inline_fields_share_a_text_display_and_stacked_fields_get_their_own() {
+        let fields = [
+            EmbedField {
+                name: "Players".into(),
+                value: "18/32".into(),
+                inline: true,
+            },
+            EmbedField {
+                name: "Status".into(),
+                value: "Online".into(),
+                inline: true,
+            },
+            EmbedField {
+                name: "Address".into(),
+                value: "play.example.com".into(),
+                inline: false,
+            },
+        ];
+        let mut components = Vec::new();
+        append_field_components(&fields, &mut components);
+
+        assert_eq!(components.len(), 2);
+        assert_eq!(
+            components[0]["content"],
+            "**Players:** 18/32  |  **Status:** Online"
+        );
+        assert_eq!(components[1]["content"], "**Address**\nplay.example.com");
+    }
+
+    #[test]
+    fn deserializes_settings_saved_before_custom_blocks_were_added() {
+        let settings: EmbedSettings = serde_json::from_str(
+            r#"{"title":"Old title","description":"Old description","accent_color":5793266,"image_url":"","buttons":[{"label":"Open","url":"https://example.com"}]}"#,
+        )
+        .unwrap();
+
+        assert!(settings.fields.is_empty());
+        assert!(settings.text_blocks.is_empty());
+        assert!(settings.gallery_images.is_empty());
+        assert!(!settings.buttons[0].disabled);
+    }
+
+    #[test]
+    fn includes_gallery_and_spoiler_settings_in_payload() {
+        let settings = EmbedSettings {
+            spoiler: true,
+            description: String::new(),
+            gallery_images: vec![EmbedGalleryImage {
+                url: "https://example.com/image.png".into(),
+                description: "Panel image".into(),
+            }],
+            ..EmbedSettings::default()
+        };
+        let payload: Value = serde_json::from_str(&build_payload(&settings).unwrap()).unwrap();
+
+        assert_eq!(payload["component"]["spoiler"], true);
+        assert_eq!(payload["component"]["components"][1]["type"], 12);
+        assert_eq!(
+            payload["component"]["components"][1]["items"][0]["description"],
+            "Panel image"
+        );
     }
 
     #[test]

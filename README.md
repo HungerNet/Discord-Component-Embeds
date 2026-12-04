@@ -2,7 +2,7 @@
 
 This extension adds a Discord Component Embed to the panel's existing root document. It intercepts `GET /`, starts with the HTML produced by Calagopus, inserts Open Graph fallback metadata and Discord's JSON component payload into the existing `<head>`, and returns the original panel document with its CSP, per-request nonce, and security headers preserved.
 
-Administrators can configure the title, Discord-markdown description, accent color, image URL, and up to five link buttons on the extension configuration page. The default configuration works without further setup. There is no separate unfurl endpoint or alternate share URL.
+Administrators can configure the title, Discord-markdown description, accent color, thumbnail, spoiler state, ordered Markdown blocks, fields, a media gallery with descriptions, footer, and up to five ordered link buttons. Fields can be stacked or grouped onto a compact Markdown line. Discord component embeds do not support native inline-field columns, so the inline layout wraps according to the Discord client width. The default configuration works without further setup. There is no separate unfurl endpoint or alternate share URL.
 
 The root route is exclusive: another extension that also registers `/` will conflict and prevent one of the extensions from starting. The implementation uses the public `add_global_router` route API and `Settings::get_rendered_index_html`; the panel does not currently provide a dedicated head-markup hook.
 
