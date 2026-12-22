@@ -11,7 +11,6 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
-    if: ${{ !contains(github.event.head_commit.message, 'Merge pull request') }}
 
     steps:
       - name: Checkout
@@ -43,12 +42,6 @@ jobs:
           echo "DESC<<EOF" >> $GITHUB_ENV
           yq '.description' version.yaml >> $GITHUB_ENV
           echo "EOF" >> $GITHUB_ENV
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add version.yaml
-          git commit -m "chore: bump version to $VERSION"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
 
       - name: Stop if run=false
         if: ${{ env.RUN == 'false' }}
@@ -103,6 +96,7 @@ jobs:
           excluded_parts = {".git", "node_modules", "target", "dist"}
           with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.write("Metadata.toml", "Metadata.toml")
+            archive.write("LICENSE", "LICENSE")
             for directory in (Path("backend"), Path("frontend")):
               archive.writestr(f"{directory.as_posix()}/", "")
               for path in sorted(directory.rglob("*")):
@@ -116,6 +110,7 @@ jobs:
 
           required_entries = {
             "Metadata.toml",
+            "LICENSE",
             "backend/",
             "backend/Cargo.toml",
             "backend/src/",
@@ -132,11 +127,23 @@ jobs:
 
           print(f"Created {archive_path} with Cargo version {cargo_version}.")
 
+      - name: Commit version bump
+        if: ${{ env.RUN == 'true' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.yaml
+          git commit -m "chore: bump version to $VERSION"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          echo "RELEASE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
       - name: Create GitHub Release
         if: ${{ env.RUN == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.VERSION }}
+          target_commitish: ${{ env.RELEASE_COMMIT }}
+          prerelease: ${{ contains(env.VERSION, '-') }}
           name: ${{ env.VERSION }}
           body: ${{ env.DESC }}
           files: |
