@@ -143,7 +143,6 @@ jobs:
         with:
           tag_name: ${{ env.VERSION }}
           target_commitish: ${{ env.RELEASE_COMMIT }}
-          prerelease: ${{ contains(env.VERSION, '-') }}
           name: ${{ env.VERSION }}
           body: ${{ env.DESC }}
           files: |
