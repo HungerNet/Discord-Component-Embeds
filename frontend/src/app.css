@@ -77,8 +77,16 @@
 .discord-markdown h4 {
   margin-block: 0 8px;
   color: #f2f3f5;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 700;
+}
+
+.discord-markdown h1 {
+  font-size: 24px;
+}
+
+.discord-markdown h2 {
+  font-size: 20px;
 }
 
 .discord-markdown p,
@@ -116,14 +124,24 @@
   object-fit: cover;
 }
 
-.discord-preview-image video {
-  display: block;
-  max-width: 100%;
-  max-height: 260px;
+.discord-preview-video {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  aspect-ratio: 4 / 3;
+  max-height: 180px;
+  width: 100%;
+  padding: 8px;
   border-radius: 4px;
   background: #000;
+  color: #dbdee1;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
+.discord-preview-image.spoiler .discord-preview-video,
 .discord-preview-image.spoiler img {
   filter: blur(8px);
 }
@@ -168,12 +186,6 @@
   aspect-ratio: 4 / 3;
 }
 
-.discord-preview-gallery .discord-preview-image video {
-  width: 100%;
-  max-height: 180px;
-  aspect-ratio: 4 / 3;
-}
-
 .discord-preview-separator {
   height: 1px;
   margin-block: 4px;
@@ -206,6 +218,12 @@
   color: #fff;
   font-size: 13px;
   font-weight: 500;
+}
+
+.discord-preview-emoji {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
 }
 
 .discord-preview-button.disabled {

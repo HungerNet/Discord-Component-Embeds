@@ -3,6 +3,7 @@ import {
   Button,
   ColorInput,
   Group,
+  Loader,
   Paper,
   NumberInput,
   SegmentedControl,
@@ -14,20 +15,19 @@ import {
   TextInput,
   Textarea,
 } from '@mantine/core';
-import { IconArrowDown, IconArrowUp, IconDeviceFloppy, IconEye, IconPlus, IconTrash } from '@tabler/icons-react';
-import { useEffect, useMemo, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import { IconArrowDown, IconArrowUp, IconDeviceFloppy, IconEye, IconPlayerPlay, IconPlus, IconRefresh, IconTrash } from '@tabler/icons-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import { axiosInstance, httpErrorToHuman } from '@/api/axios.ts';
 
 type EmbedButton = { label: string; url: string; emoji: string; disabled: boolean; id: number | null };
 type SectionAccessory =
   | { kind: 'button'; button: EmbedButton }
   | { kind: 'thumbnail'; url: string; description: string; spoiler: boolean };
-type MediaGalleryItem = { url: string; description: string };
+type MediaGalleryItem = { url: string; description: string; spoiler: boolean };
 type EmbedBlock =
   | { kind: 'text_display'; content: string }
   | { kind: 'section'; texts: string[]; accessory: SectionAccessory }
-  | { kind: 'thumbnail'; url: string; description: string; spoiler: boolean }
   | { kind: 'media_gallery'; items: MediaGalleryItem[] }
   | { kind: 'separator'; divider: boolean; spacing: 1 | 2 }
   | { kind: 'action_row'; buttons: EmbedButton[] };
@@ -54,7 +54,6 @@ const settingsUrl = '/api/admin/extensions/dev.hungernet.discordcomponentembeds/
 const blockKinds: { value: BlockKind; label: string }[] = [
   { value: 'text_display', label: 'Text Display' },
   { value: 'section', label: 'Section' },
-  { value: 'thumbnail', label: 'Thumbnail' },
   { value: 'media_gallery', label: 'Media Gallery' },
   { value: 'separator', label: 'Separator' },
   { value: 'action_row', label: 'Action Row' },
@@ -74,8 +73,6 @@ function createBlock(kind: BlockKind): EmbedBlock {
         texts: [''],
         accessory: { kind: 'button', button: blankButton() },
       };
-    case 'thumbnail':
-      return { kind, url: '', description: '', spoiler: false };
     case 'media_gallery':
       return { kind, items: [] };
     case 'separator':
@@ -97,7 +94,7 @@ function moveItem<T>(items: T[], index: number, direction: -1 | 1): T[] {
 function blockComponentCount(block: EmbedBlock): number {
   switch (block.kind) {
     case 'text_display':
-    case 'thumbnail':
+      return block.content.trim() ? 1 : 0;
     case 'separator':
       return 1;
     case 'section':
@@ -109,22 +106,46 @@ function blockComponentCount(block: EmbedBlock): number {
   }
 }
 
+// Following a preview link in the same tab would discard unsaved edits.
+const markdownComponents: Components = {
+  a: ({ href, children }) => <a href={href} target='_blank' rel='noopener noreferrer'>{children}</a>,
+};
+
 function Markdown({ content }: { content: string }) {
   return (
     <div className='discord-markdown'>
-      <ReactMarkdown>{content}</ReactMarkdown>
+      <ReactMarkdown components={markdownComponents}>{content}</ReactMarkdown>
+    </div>
+  );
+}
+
+function EmojiPreview({ emoji }: { emoji: string }) {
+  const custom = emoji.trim().match(/^<(a?):([^:]+):(\d+)>$/);
+  if (!custom) return <span>{emoji}</span>;
+
+  const [, animated, name, id] = custom;
+  return (
+    <img
+      className='discord-preview-emoji'
+      src={`https://cdn.discordapp.com/emojis/${id}.${animated ? 'gif' : 'png'}`}
+      alt={`:${name}:`}
+    />
+  );
+}
+
+function ButtonPreview({ button }: { button: EmbedButton }) {
+  const label = button.label || (button.emoji ? '' : 'Link button');
+  return (
+    <div className={button.disabled ? 'discord-preview-button disabled' : 'discord-preview-button'}>
+      {button.emoji && <EmojiPreview emoji={button.emoji} />}
+      {label}
     </div>
   );
 }
 
 function AccessoryPreview({ accessory }: { accessory: SectionAccessory }) {
   if (accessory.kind === 'button') {
-    return (
-      <div className={accessory.button.disabled ? 'discord-preview-button disabled' : 'discord-preview-button'}>
-        {accessory.button.emoji && <span>{accessory.button.emoji}</span>}
-        {accessory.button.label || 'Link button'}
-      </div>
-    );
+    return <ButtonPreview button={accessory.button} />;
   }
   if (!accessory.url) return <div className='discord-preview-accessory empty'>Thumbnail</div>;
   return <div className='discord-preview-accessory'><PreviewImage url={accessory.url} description={accessory.description} spoiler={accessory.spoiler} /></div>;
@@ -144,16 +165,20 @@ function GalleryMediaPreview({ item }: { item: MediaGalleryItem }) {
   const path = item.url.split(/[?#]/, 1)[0].toLowerCase();
   const isVideo = /\.(mp4|webm|mov)$/.test(path);
 
+  // The panel's Content-Security-Policy only allows same-origin media, so remote videos cannot play here.
   if (isVideo) {
     return (
-      <figure className='discord-preview-image'>
-        <video src={item.url} controls preload='metadata' />
+      <figure className={item.spoiler ? 'discord-preview-image spoiler' : 'discord-preview-image'}>
+        <a className='discord-preview-video' href={item.url} target='_blank' rel='noopener noreferrer'>
+          <IconPlayerPlay size={24} />
+          <span>{path.split('/').pop()}</span>
+        </a>
         {item.description && <figcaption>{item.description}</figcaption>}
       </figure>
     );
   }
 
-  return <PreviewImage url={item.url} description={item.description} />;
+  return <PreviewImage url={item.url} description={item.description} spoiler={item.spoiler} />;
 }
 
 function PreviewBlock({ block }: { block: EmbedBlock }) {
@@ -173,8 +198,6 @@ function PreviewBlock({ block }: { block: EmbedBlock }) {
           <AccessoryPreview accessory={block.accessory} />
         </div>
       );
-    case 'thumbnail':
-      return <PreviewImage url={block.url} description={block.description} spoiler={block.spoiler} />;
     case 'media_gallery':
       return (
         <div className='discord-preview-gallery'>
@@ -186,12 +209,7 @@ function PreviewBlock({ block }: { block: EmbedBlock }) {
     case 'action_row':
       return (
         <div className='discord-preview-actions'>
-          {block.buttons.map((button, index) => (
-            <div className={button.disabled ? 'discord-preview-button disabled' : 'discord-preview-button'} key={index}>
-              {button.emoji && <span>{button.emoji}</span>}
-              {button.label || 'Link button'}
-            </div>
-          ))}
+          {block.buttons.map((button, index) => <ButtonPreview button={button} key={index} />)}
         </div>
       );
   }
@@ -292,7 +310,7 @@ function ButtonEditor({
           label='Component ID (optional)'
           min={0}
           max={4294967295}
-          precision={0}
+          allowDecimal={false}
           value={button.id ?? ''}
           onChange={(value) => onChange({ ...button, id: typeof value === 'number' ? value : null })}
         />
@@ -343,7 +361,7 @@ function BlockEditor({
       {block.kind === 'text_display' && (
         <Textarea
           label='Discord Markdown'
-          placeholder='## Heading\nWrite your content…'
+          placeholder={'## Heading\nWrite your content…'}
           minRows={3}
           autosize
           maxRows={10}
@@ -358,7 +376,7 @@ function BlockEditor({
             <Group key={textIndex} align='end' wrap='wrap'>
               <Textarea
                 label={`Text Display ${textIndex + 1} of ${block.texts.length}`}
-                placeholder='## Section heading\nSection details…'
+                placeholder={'## Section heading\nSection details…'}
                 minRows={2}
                 autosize
                 maxRows={6}
@@ -407,20 +425,9 @@ function BlockEditor({
               onChange={(changes) => patch(block, {
                 accessory: { ...block.accessory as Extract<SectionAccessory, { kind: 'thumbnail' }>, ...changes },
               })}
-              showSpoiler
             />
           )}
         </Stack>
-      )}
-
-      {block.kind === 'thumbnail' && (
-        <MediaFields
-          url={block.url}
-          description={block.description}
-          spoiler={block.spoiler}
-          onChange={(changes) => patch(block, changes)}
-          showSpoiler
-        />
       )}
 
       {block.kind === 'media_gallery' && (
@@ -449,6 +456,15 @@ function BlockEditor({
                 }}
                 style={{ flex: 1, minWidth: 180 }}
               />
+              <Switch
+                label='Spoiler'
+                checked={item.spoiler}
+                onChange={(event) => {
+                  const items = [...block.items];
+                  items[itemIndex] = { ...item, spoiler: event.currentTarget.checked };
+                  patch(block, { items });
+                }}
+              />
               <Group gap={2}>
                 <IconAction label='Move media up' disabled={itemIndex === 0} onClick={() => patch(block, { items: moveItem(block.items, itemIndex, -1) })}><IconArrowUp size={16} /></IconAction>
                 <IconAction label='Move media down' disabled={itemIndex === block.items.length - 1} onClick={() => patch(block, { items: moveItem(block.items, itemIndex, 1) })}><IconArrowDown size={16} /></IconAction>
@@ -461,7 +477,7 @@ function BlockEditor({
             variant='default'
             leftSection={<IconPlus size={16} />}
             disabled={mediaCount >= 10}
-            onClick={() => patch(block, { items: [...block.items, { url: '', description: '' }] })}
+            onClick={() => patch(block, { items: [...block.items, { url: '', description: '', spoiler: false }] })}
           >Add media item ({mediaCount}/10 total)</Button>
         </Stack>
       )}
@@ -528,19 +544,17 @@ function MediaFields({
   description,
   spoiler,
   onChange,
-  showSpoiler,
 }: {
   url: string;
   description: string;
   spoiler: boolean;
   onChange: (changes: { url?: string; description?: string; spoiler?: boolean }) => void;
-  showSpoiler?: boolean;
 }) {
   return (
     <Stack gap='xs'>
       <TextInput
         label='Media URL'
-        placeholder='https://example.com/image.webp or video.mp4'
+        placeholder='https://example.com/image.webp'
         value={url}
         onChange={(event) => onChange({ url: event.currentTarget.value })}
       />
@@ -550,9 +564,7 @@ function MediaFields({
         value={description}
         onChange={(event) => onChange({ description: event.currentTarget.value })}
       />
-      {showSpoiler && (
-        <Switch label='Spoiler media' checked={spoiler} onChange={(event) => onChange({ spoiler: event.currentTarget.checked })} />
-      )}
+      <Switch label='Spoiler media' checked={spoiler} onChange={(event) => onChange({ spoiler: event.currentTarget.checked })} />
     </Stack>
   );
 }
@@ -560,17 +572,22 @@ function MediaFields({
 export default function DiscordEmbedBuilder() {
   const [settings, setSettings] = useState<EmbedSettings>(defaults);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
   const [nextBlockKind, setNextBlockKind] = useState<BlockKind | null>('text_display');
 
-  useEffect(() => {
+  const load = useCallback(() => {
+    setLoading(true);
+    setLoadError('');
     axiosInstance
       .get<EmbedSettings>(settingsUrl)
       .then(({ data }) => setSettings({ ...defaults, ...data, blocks: data.blocks ?? [] }))
-      .catch((error) => setMessage(httpErrorToHuman(error)))
+      .catch((error) => setLoadError(httpErrorToHuman(error)))
       .finally(() => setLoading(false));
   }, []);
+
+  useEffect(load, [load]);
 
   const mediaCount = useMemo(() => settings.blocks.reduce(
     (total, block) => total + (block.kind === 'media_gallery' ? block.items.length : 0),
@@ -608,6 +625,21 @@ export default function DiscordEmbedBuilder() {
     setSettings((current) => ({ ...current, blocks: [...current.blocks, createBlock(nextBlockKind)] }));
   };
 
+  // Editing the defaults after a failed load would overwrite the saved embed.
+  if (loading || loadError) {
+    return (
+      <Paper withBorder p='xl' radius='sm' ta='center'>
+        {loading ? <Loader aria-label='Loading embed settings' /> : (
+          <Stack align='center' gap='sm'>
+            <Text fw={600}>Could not load the saved embed</Text>
+            <Text role='alert' size='sm' c='red'>{loadError}</Text>
+            <Button variant='default' leftSection={<IconRefresh size={16} />} onClick={load}>Try again</Button>
+          </Stack>
+        )}
+      </Paper>
+    );
+  }
+
   return (
     <Stack gap='lg' className='discord-embed-builder'>
       <Group justify='space-between' align='center'>
@@ -617,7 +649,7 @@ export default function DiscordEmbedBuilder() {
         </div>
         <Group gap='sm'>
           <Badge color={componentCount > 40 ? 'red' : 'gray'} variant='light'>{componentCount}/40 components</Badge>
-          <Button leftSection={<IconDeviceFloppy size={16} />} onClick={save} loading={saving} disabled={loading || componentCount > 40}>Save</Button>
+          <Button leftSection={<IconDeviceFloppy size={16} />} onClick={save} loading={saving} disabled={componentCount > 40}>Save</Button>
         </Group>
       </Group>
 
@@ -646,7 +678,7 @@ export default function DiscordEmbedBuilder() {
                   label='Accent color'
                   format='hex'
                   value={`#${settings.accent_color.toString(16).padStart(6, '0')}`}
-                  onChange={(value) => setSettings({ ...settings, accent_color: Number.parseInt(value.slice(1), 16) || 0 })}
+                  onChange={(value) => setSettings({ ...settings, accent_color: Number.parseInt(value.replace('#', ''), 16) & 0xffffff })}
                 />
                 <TextInput
                   label='Title thumbnail URL (optional)'

@@ -15,12 +15,15 @@ use shared::{
     models::user::GetPermissionManager,
     response::{ApiResponse, ApiResponseResult},
 };
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 const PACKAGE_NAME: &str = "dev.hungernet.discordcomponentembeds";
 const MAX_DISCORD_PAYLOAD_BYTES: usize = 3_000;
 const MAX_DISCORD_COMPONENTS: usize = 40;
 const MAX_MEDIA_GALLERY_ITEMS: usize = 10;
+const MAX_ACTION_ROW_BUTTONS: usize = 5;
+const MAX_MEDIA_URL_CHARS: usize = 2_048;
+const MAX_BUTTON_URL_CHARS: usize = 512;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -74,21 +77,37 @@ enum EmbedBlock {
         content: String,
         accessory: Option<SectionAccessory>,
     },
+    /// Only read from older configurations. Discord accepts Thumbnails solely as a Section
+    /// accessory, so `migrate_legacy_blocks` turns these into single-item Media Galleries.
     Thumbnail {
         url: String,
+        #[serde(default)]
         description: String,
+        #[serde(default)]
         spoiler: bool,
     },
     MediaGallery {
+        #[serde(default)]
         items: Vec<MediaGalleryItem>,
     },
     Separator {
+        #[serde(default = "default_divider")]
         divider: bool,
+        #[serde(default = "default_spacing")]
         spacing: u8,
     },
     ActionRow {
+        #[serde(default)]
         buttons: Vec<EmbedButton>,
     },
+}
+
+fn default_divider() -> bool {
+    true
+}
+
+fn default_spacing() -> u8 {
+    1
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -99,7 +118,9 @@ enum SectionAccessory {
     },
     Thumbnail {
         url: String,
+        #[serde(default)]
         description: String,
+        #[serde(default)]
         spoiler: bool,
     },
 }
@@ -130,6 +151,7 @@ struct LegacyGalleryImage {
 struct MediaGalleryItem {
     url: String,
     description: String,
+    spoiler: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -145,11 +167,26 @@ struct EmbedButton {
 impl EmbedSettings {
     fn migrate_legacy_blocks(&mut self) {
         for block in &mut self.blocks {
-            if let EmbedBlock::Section { texts, content, .. } = block
-                && texts.is_empty()
-                && !content.is_empty()
-            {
-                texts.push(std::mem::take(content));
+            match block {
+                EmbedBlock::Section { texts, content, .. }
+                    if texts.is_empty() && !content.is_empty() =>
+                {
+                    texts.push(std::mem::take(content));
+                }
+                EmbedBlock::Thumbnail {
+                    url,
+                    description,
+                    spoiler,
+                } => {
+                    *block = EmbedBlock::MediaGallery {
+                        items: vec![MediaGalleryItem {
+                            url: std::mem::take(url),
+                            description: std::mem::take(description),
+                            spoiler: *spoiler,
+                        }],
+                    };
+                }
+                _ => {}
             }
         }
 
@@ -182,6 +219,7 @@ impl EmbedSettings {
                     .map(|image| MediaGalleryItem {
                         url: image.url,
                         description: image.description,
+                        spoiler: false,
                     })
                     .collect(),
             });
@@ -191,12 +229,49 @@ impl EmbedSettings {
                 content: format!("*{}*", self.footer),
             });
         }
-        if !self.buttons.is_empty() {
-            self.blocks.push(EmbedBlock::ActionRow {
-                buttons: std::mem::take(&mut self.buttons),
-            });
-        }
+        let buttons = std::mem::take(&mut self.buttons);
+        self.blocks
+            .extend(
+                buttons
+                    .chunks(MAX_ACTION_ROW_BUTTONS)
+                    .map(|buttons| EmbedBlock::ActionRow {
+                        buttons: buttons.to_vec(),
+                    }),
+            );
     }
+}
+
+/// Parses a stored configuration, keeping every part that is still readable. The panel skips an
+/// extension whose settings fail to deserialize, which would leave the builder unable to load or
+/// repair them.
+fn parse_stored_settings(raw: &str) -> EmbedSettings {
+    let error = match serde_json::from_str(raw) {
+        Ok(settings) => return settings,
+        Err(error) => error,
+    };
+    tracing::error!("stored Discord Component Embed settings are partly unreadable: {error}");
+
+    let Ok(Value::Object(mut stored)) = serde_json::from_str::<Value>(raw) else {
+        return EmbedSettings::default();
+    };
+    if let Some(Value::Array(blocks)) = stored.get_mut("blocks") {
+        blocks.retain(|block| match EmbedBlock::deserialize(block) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!("dropping unreadable Discord Component Embed block: {error}");
+                false
+            }
+        });
+    }
+    stored.retain(|key, value| {
+        let readable = EmbedSettings::deserialize(json!({ key.as_str(): &*value })).is_ok();
+        if !readable {
+            tracing::warn!("resetting unreadable Discord Component Embed setting `{key}`");
+        }
+        readable
+    });
+
+    EmbedSettings::deserialize(Value::Object(stored)).unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -219,7 +294,7 @@ impl SettingsDeserializeExt for EmbedSettingsDeserializer {
         deserializer: ExtensionSettingsValueDeserializer<'_>,
     ) -> Result<ExtensionSettings, anyhow::Error> {
         let mut settings = match deserializer.read_raw_setting("config") {
-            Some(value) => serde_json::from_str(value)?,
+            Some(value) => parse_stored_settings(value),
             None => EmbedSettings::default(),
         };
         settings.migrate_legacy_blocks();
@@ -283,22 +358,17 @@ async fn root_document(state: GetState) -> ApiResponseResult {
             settings
                 .get_extension_settings::<EmbedSettings>(PACKAGE_NAME)
                 .cloned()
-                .unwrap_or_default()
         })
         .await
+        .flatten()
     {
-        Ok(settings) => settings,
+        Ok(settings) => Some(settings),
         Err(error) => {
             tracing::error!("failed to load Discord Component Embed settings: {error:#}");
-            EmbedSettings::default()
+            None
         }
     };
-
-    let markup = component_embed_markup(&settings).unwrap_or_else(|error| {
-        tracing::error!("invalid Discord Component Embed settings: {error}");
-        component_embed_markup(&EmbedSettings::default()).unwrap_or_default()
-    });
-    let html = decorate_index_html(rendered.html.as_ref(), nonce.as_deref(), &settings, &markup);
+    let html = render_document(rendered.html.as_ref(), nonce.as_deref(), settings.as_ref());
 
     ApiResponse::new(Body::from(html))
         .with_header("Content-Type", "text/html")
@@ -320,9 +390,10 @@ async fn get_settings(state: GetState, permissions: GetPermissionManager) -> Api
 async fn update_settings(
     state: GetState,
     permissions: GetPermissionManager,
-    Json(settings): Json<EmbedSettings>,
+    Json(mut settings): Json<EmbedSettings>,
 ) -> ApiResponseResult {
     permissions.has_admin_permission("extensions.manage")?;
+    settings.migrate_legacy_blocks();
     validate_settings(&settings).map_err(ApiResponse::error)?;
 
     let mut current = state.settings.get_mut().await?;
@@ -342,7 +413,7 @@ fn validate_settings(settings: &EmbedSettings) -> Result<(), &'static str> {
     if settings.accent_color > 0xFFFFFF {
         return Err("Accent color must be a 24-bit RGB value.");
     }
-    if !settings.image_url.is_empty() && !is_http_url(&settings.image_url) {
+    if !settings.image_url.is_empty() && !is_http_url(&settings.image_url, MAX_MEDIA_URL_CHARS) {
         return Err(
             "Image URL must be an absolute HTTP or HTTPS URL no longer than 2,048 characters.",
         );
@@ -362,10 +433,26 @@ fn validate_settings(settings: &EmbedSettings) -> Result<(), &'static str> {
     build_payload(settings).map(|_| ())
 }
 
-fn is_http_url(value: &str) -> bool {
-    value.len() <= 2_048
-        && (value.starts_with("https://") || value.starts_with("http://"))
-        && !value.chars().any(char::is_whitespace)
+fn is_http_url(value: &str, max_chars: usize) -> bool {
+    if value.chars().count() > max_chars
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    !host.is_empty() && !host.starts_with(':')
 }
 
 fn build_payload(settings: &EmbedSettings) -> Result<String, &'static str> {
@@ -394,6 +481,14 @@ fn build_payload(settings: &EmbedSettings) -> Result<String, &'static str> {
         if let Some(component) = render_block(block)? {
             components.push(component);
         }
+    }
+
+    let mut ids = HashSet::new();
+    if !components
+        .iter()
+        .all(|component| collect_unique_ids(component, &mut ids))
+    {
+        return Err("Component IDs must be unique within the embed.");
     }
 
     let component_count = 1 + components.iter().map(count_component_tree).sum::<usize>();
@@ -450,11 +545,9 @@ fn render_block(block: &EmbedBlock) -> Result<Option<Value>, &'static str> {
                 "accessory": render_accessory(accessory)?,
             })))
         }
-        EmbedBlock::Thumbnail {
-            url,
-            description,
-            spoiler,
-        } => Ok(Some(thumbnail_component(url, description, *spoiler)?)),
+        EmbedBlock::Thumbnail { .. } => {
+            Err("A Thumbnail can only be used as the accessory of a Section.")
+        }
         EmbedBlock::MediaGallery { items } => {
             if items.is_empty() {
                 return Err("A Media Gallery must contain at least one media item.");
@@ -465,6 +558,9 @@ fn render_block(block: &EmbedBlock) -> Result<Option<Value>, &'static str> {
                 let mut rendered = json!({ "media": { "url": item.url } });
                 if !item.description.is_empty() {
                     rendered["description"] = json!(item.description);
+                }
+                if item.spoiler {
+                    rendered["spoiler"] = json!(true);
                 }
                 rendered_items.push(rendered);
             }
@@ -481,7 +577,7 @@ fn render_block(block: &EmbedBlock) -> Result<Option<Value>, &'static str> {
             })))
         }
         EmbedBlock::ActionRow { buttons } => {
-            if !(1..=5).contains(&buttons.len()) {
+            if !(1..=MAX_ACTION_ROW_BUTTONS).contains(&buttons.len()) {
                 return Err("An Action Row must contain between one and five link Buttons.");
             }
             let mut rendered_buttons = Vec::with_capacity(buttons.len());
@@ -508,6 +604,7 @@ fn thumbnail_component(url: &str, description: &str, spoiler: bool) -> Result<Va
     let media = MediaGalleryItem {
         url: url.to_owned(),
         description: description.to_owned(),
+        spoiler,
     };
     validate_media(&media)?;
     let mut component = json!({
@@ -522,7 +619,7 @@ fn thumbnail_component(url: &str, description: &str, spoiler: bool) -> Result<Va
 }
 
 fn validate_media(media: &MediaGalleryItem) -> Result<(), &'static str> {
-    if !is_http_url(&media.url) {
+    if !is_http_url(&media.url, MAX_MEDIA_URL_CHARS) {
         return Err(
             "Media URLs must be absolute HTTP or HTTPS URLs no longer than 2,048 characters.",
         );
@@ -542,9 +639,9 @@ fn render_button(button: &EmbedButton) -> Result<Value, &'static str> {
     if label.chars().count() > 80 {
         return Err("Button labels must not exceed 80 characters.");
     }
-    if !is_http_url(&button.url) {
+    if !is_http_url(&button.url, MAX_BUTTON_URL_CHARS) {
         return Err(
-            "Button destinations must be absolute HTTP or HTTPS URLs no longer than 2,048 characters.",
+            "Button destinations must be absolute HTTP or HTTPS URLs no longer than 512 characters.",
         );
     }
 
@@ -557,7 +654,8 @@ fn render_button(button: &EmbedButton) -> Result<Value, &'static str> {
     if !label.is_empty() {
         component["label"] = json!(label);
     }
-    if let Some(id) = button.id {
+    // Discord treats an ID of 0 as unset.
+    if let Some(id) = button.id.filter(|id| *id != 0) {
         component["id"] = json!(id);
     }
     if !emoji.is_empty() {
@@ -591,8 +689,77 @@ fn parse_button_emoji(emoji: &str) -> Result<Value, &'static str> {
     if emoji.starts_with('<') || emoji.starts_with(':') {
         return Err("Custom emoji must use Discord format <:name:id> or <a:name:id>.");
     }
+    if !is_unicode_emoji(emoji) {
+        return Err("Button emoji must be a single Unicode emoji or a custom Discord emoji.");
+    }
 
     Ok(json!({ "name": emoji }))
+}
+
+/// Checks the shape of a single emoji: a keycap, a flag, or pictographs joined by ZWJ, each with
+/// optional variation selector, skin tone, and tag characters.
+fn is_unicode_emoji(value: &str) -> bool {
+    let characters: Vec<char> = value.chars().collect();
+    match characters.as_slice() {
+        ['0'..='9' | '#' | '*', '\u{20E3}'] | ['0'..='9' | '#' | '*', '\u{FE0F}', '\u{20E3}'] => {
+            return true;
+        }
+        ['\u{1F1E6}'..='\u{1F1FF}', '\u{1F1E6}'..='\u{1F1FF}'] => return true,
+        _ => {}
+    }
+
+    characters
+        .split(|character| *character == '\u{200D}')
+        .all(|element| {
+            element.split_first().is_some_and(|(base, modifiers)| {
+                is_emoji_base(*base)
+                    && modifiers.iter().all(|modifier| {
+                        matches!(
+                            modifier,
+                            '\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}' | '\u{E0020}'..='\u{E007F}'
+                        )
+                    })
+            })
+        })
+}
+
+fn is_emoji_base(character: char) -> bool {
+    matches!(
+        character,
+        '\u{A9}' | '\u{AE}'
+            | '\u{203C}'
+            | '\u{2049}'
+            | '\u{2122}'
+            | '\u{2139}'
+            | '\u{2194}'..='\u{21AA}'
+            | '\u{231A}'..='\u{23FF}'
+            | '\u{24C2}'
+            | '\u{25AA}'..='\u{27BF}'
+            | '\u{2934}'..='\u{2935}'
+            | '\u{2B05}'..='\u{2B55}'
+            | '\u{3030}'
+            | '\u{303D}'
+            | '\u{3297}'
+            | '\u{3299}'
+            | '\u{1F000}'..='\u{1F1E5}'
+            | '\u{1F200}'..='\u{1FAFF}'
+    )
+}
+
+fn collect_unique_ids(component: &Value, ids: &mut HashSet<u64>) -> bool {
+    let own_id_is_unique = component
+        .get("id")
+        .and_then(Value::as_u64)
+        .is_none_or(|id| ids.insert(id));
+
+    own_id_is_unique
+        && component
+            .get("components")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .chain(component.get("accessory"))
+            .all(|child| collect_unique_ids(child, ids))
 }
 
 fn count_component_tree(component: &Value) -> usize {
@@ -614,58 +781,197 @@ fn component_embed_markup(settings: &EmbedSettings) -> Result<String, &'static s
     ))
 }
 
+/// Renders the root page. Without usable settings the panel's own metadata is kept, and an invalid
+/// component payload is left out so Discord falls back to the Open Graph tags.
+fn render_document(
+    document: &str,
+    nonce: Option<&str>,
+    settings: Option<&EmbedSettings>,
+) -> String {
+    let Some(settings) = settings else {
+        return insert_head_markup(document.to_owned(), nonce, "");
+    };
+    let markup = component_embed_markup(settings).unwrap_or_else(|error| {
+        tracing::warn!("omitting invalid Discord Component Embed payload: {error}");
+        String::new()
+    });
+
+    decorate_index_html(document, nonce, settings, &markup)
+}
+
 fn decorate_index_html(
     document: &str,
     nonce: Option<&str>,
     settings: &EmbedSettings,
     markup: &str,
 ) -> String {
-    let Some(head_end) = document.rfind("</head>") else {
-        tracing::error!("panel index document has no closing head tag; serving it unchanged");
-        return document.to_owned();
-    };
+    let title = markdown_to_plain_text(&settings.title);
+    let description = markdown_to_plain_text(&settings.description);
 
     let mut decorated = document.to_owned();
-    replace_meta_content(&mut decorated, "meta-og-title", &settings.title);
-    replace_meta_content(&mut decorated, "meta-og-desc", &settings.description);
-    replace_meta_content(&mut decorated, "meta-tw-title", &settings.title);
-    replace_meta_content(&mut decorated, "meta-tw-desc", &settings.description);
-    let preview_image = preview_image_url(settings);
-    if let Some(preview_image) = preview_image {
+    replace_meta_content(&mut decorated, "meta-og-title", &title);
+    replace_meta_content(&mut decorated, "meta-og-desc", &description);
+    replace_meta_content(&mut decorated, "meta-tw-title", &title);
+    replace_meta_content(&mut decorated, "meta-tw-desc", &description);
+    if let Some(preview_image) = preview_image_url(settings) {
         replace_meta_content(&mut decorated, "meta-og-image", preview_image);
         replace_meta_content(&mut decorated, "meta-tw-image", preview_image);
     }
 
+    insert_head_markup(decorated, nonce, markup)
+}
+
+fn insert_head_markup(mut document: String, nonce: Option<&str>, markup: &str) -> String {
+    let Some(head_end) = document.find("</head>") else {
+        tracing::error!("panel index document has no closing head tag; serving it unchanged");
+        return document;
+    };
     let nonce_meta = nonce
         .map(|nonce| format!("<meta name=\"cap-script-nonce\" content=\"{nonce}\">"))
         .unwrap_or_default();
-    let head_end = decorated.rfind("</head>").unwrap_or(head_end);
-    decorated.insert_str(head_end, &format!("{nonce_meta}{markup}"));
-    decorated
+
+    document.insert_str(head_end, &format!("{nonce_meta}{markup}"));
+    document
 }
 
+/// Open Graph consumers show text verbatim, so Discord Markdown is reduced to its visible text.
+fn markdown_to_plain_text(markdown: &str) -> String {
+    let plain = markdown
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("```"))
+        .map(|line| {
+            let line = line.trim_end();
+            let content = ["### ", "## ", "# ", "-# ", ">>> ", "> "]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+                .unwrap_or(line);
+            inline_markdown_to_plain_text(content)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    plain.trim().to_owned()
+}
+
+fn inline_markdown_to_plain_text(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(character) = rest.chars().next() {
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let end = rest
+                .find(|character: char| character.is_whitespace() || matches!(character, ')' | '>'))
+                .unwrap_or(rest.len());
+            plain.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+        if character == '\\'
+            && let Some(escaped) = rest[1..].chars().next()
+            && escaped.is_ascii_punctuation()
+        {
+            plain.push(escaped);
+            rest = &rest[2..];
+            continue;
+        }
+        if let Some((label, after)) = split_markdown_link(rest) {
+            plain.push_str(&inline_markdown_to_plain_text(label));
+            rest = after;
+            continue;
+        }
+        if let Some((name, after)) = split_custom_emoji(rest) {
+            plain.push_str(&format!(":{name}:"));
+            rest = after;
+            continue;
+        }
+        if let Some((inner, after)) = split_delimited(rest, plain.chars().next_back()) {
+            if character == '`' {
+                plain.push_str(inner);
+            } else {
+                plain.push_str(&inline_markdown_to_plain_text(inner));
+            }
+            rest = after;
+            continue;
+        }
+
+        plain.push(character);
+        rest = &rest[character.len_utf8()..];
+    }
+
+    plain
+}
+
+/// Splits `[label](url)` into its label and the text after it.
+fn split_markdown_link(text: &str) -> Option<(&str, &str)> {
+    let (label, target) = text.strip_prefix('[')?.split_once("](")?;
+    let (url, after) = target.split_once(')')?;
+    let url = url.trim_start_matches('<');
+
+    (!label.is_empty() && (url.starts_with("https://") || url.starts_with("http://")))
+        .then_some((label, after))
+}
+
+/// Splits `<:name:id>` or `<a:name:id>` into the emoji name and the text after it.
+fn split_custom_emoji(text: &str) -> Option<(&str, &str)> {
+    let (emoji, after) = text
+        .strip_prefix("<a:")
+        .or_else(|| text.strip_prefix("<:"))?
+        .split_once('>')?;
+    let (name, id) = emoji.split_once(':')?;
+
+    (!name.is_empty() && !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some((name, after))
+}
+
+/// Splits text wrapped in a Markdown delimiter into the wrapped text and the text after it.
+/// Underscores inside words, such as `my_server_name`, are not delimiters.
+fn split_delimited(text: &str, previous: Option<char>) -> Option<(&str, &str)> {
+    let delimiter = ["***", "**", "__", "~~", "||", "`", "*", "_"]
+        .into_iter()
+        .find(|delimiter| text.starts_with(delimiter))?;
+    let body = &text[delimiter.len()..];
+    let is_word = |character: Option<char>| character.is_some_and(char::is_alphanumeric);
+
+    if body.starts_with(char::is_whitespace) || (delimiter.starts_with('_') && is_word(previous)) {
+        return None;
+    }
+    body.match_indices(delimiter).find_map(|(end, _)| {
+        let (inner, after) = (&body[..end], &body[end + delimiter.len()..]);
+        let closes = !inner.is_empty()
+            && !inner.ends_with(char::is_whitespace)
+            && !(delimiter.starts_with('_') && is_word(after.chars().next()));
+        closes.then_some((inner, after))
+    })
+}
+
+/// Picks the Open Graph image, skipping videos and media hidden behind a spoiler.
 fn preview_image_url(settings: &EmbedSettings) -> Option<&str> {
     if !settings.image_url.is_empty() {
         return Some(&settings.image_url);
     }
 
-    for block in &settings.blocks {
-        match block {
-            EmbedBlock::Thumbnail { url, .. } if !url.is_empty() => return Some(url),
-            EmbedBlock::MediaGallery { items } => {
-                if let Some(item) = items.iter().find(|item| !item.url.is_empty()) {
-                    return Some(&item.url);
-                }
-            }
-            EmbedBlock::Section {
-                accessory: Some(SectionAccessory::Thumbnail { url, .. }),
-                ..
-            } if !url.is_empty() => return Some(url),
-            _ => {}
-        }
-    }
+    settings.blocks.iter().find_map(|block| match block {
+        EmbedBlock::MediaGallery { items } => items
+            .iter()
+            .find(|item| !item.spoiler && !item.url.is_empty() && !is_video_url(&item.url))
+            .map(|item| item.url.as_str()),
+        EmbedBlock::Section {
+            accessory: Some(SectionAccessory::Thumbnail { url, spoiler, .. }),
+            ..
+        } if !spoiler && !url.is_empty() => Some(url),
+        _ => None,
+    })
+}
 
-    None
+fn is_video_url(url: &str) -> bool {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    [".mp4", ".webm", ".mov"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
 }
 
 fn replace_meta_content(document: &mut String, id: &str, value: &str) -> bool {
@@ -781,15 +1087,11 @@ mod tests {
                         spoiler: true,
                     }),
                 },
-                EmbedBlock::Thumbnail {
-                    url: "https://example.com/thumbnail.png".into(),
-                    description: "Thumbnail".into(),
-                    spoiler: false,
-                },
                 EmbedBlock::MediaGallery {
                     items: vec![MediaGalleryItem {
                         url: "https://example.com/gallery.png".into(),
                         description: "Gallery item".into(),
+                        spoiler: true,
                     }],
                 },
                 EmbedBlock::Separator {
@@ -814,14 +1116,15 @@ mod tests {
             .map(|component| component["type"].as_u64().unwrap())
             .collect();
 
-        assert_eq!(component_types, [10, 10, 10, 9, 9, 11, 12, 14, 1]);
+        assert_eq!(component_types, [10, 10, 10, 9, 9, 12, 14, 1]);
         assert_eq!(components[3]["accessory"]["type"], 2);
         assert_eq!(components[3]["accessory"]["id"], 23);
         assert_eq!(components[3]["accessory"]["emoji"]["animated"], false);
         assert_eq!(components[4]["accessory"]["type"], 11);
         assert_eq!(components[4]["accessory"]["spoiler"], true);
-        assert_eq!(components[7]["spacing"], 2);
-        assert_eq!(components[8]["components"][0]["emoji"]["animated"], true);
+        assert_eq!(components[5]["items"][0]["spoiler"], true);
+        assert_eq!(components[6]["spacing"], 2);
+        assert_eq!(components[7]["components"][0]["emoji"]["animated"], true);
         assert_eq!(payload["component"]["type"], 17);
     }
 
@@ -910,7 +1213,7 @@ mod tests {
                     items: (0..6)
                         .map(|index| MediaGalleryItem {
                             url: format!("https://example.com/{index}.png"),
-                            description: String::new(),
+                            ..MediaGalleryItem::default()
                         })
                         .collect(),
                 },
@@ -918,7 +1221,7 @@ mod tests {
                     items: (0..5)
                         .map(|index| MediaGalleryItem {
                             url: format!("https://example.com/other-{index}.png"),
-                            description: String::new(),
+                            ..MediaGalleryItem::default()
                         })
                         .collect(),
                 },
@@ -956,12 +1259,13 @@ mod tests {
 
     #[test]
     fn rejects_non_http_media_and_link_buttons() {
-        let thumbnail = EmbedBlock::Thumbnail {
-            url: "javascript:alert(1)".into(),
-            description: String::new(),
-            spoiler: false,
+        let gallery = EmbedBlock::MediaGallery {
+            items: vec![MediaGalleryItem {
+                url: "javascript:alert(1)".into(),
+                ..MediaGalleryItem::default()
+            }],
         };
-        assert!(render_block(&thumbnail).is_err());
+        assert!(render_block(&gallery).is_err());
 
         let button = EmbedButton {
             label: "Open".into(),
@@ -969,5 +1273,214 @@ mod tests {
             ..EmbedButton::default()
         };
         assert!(render_button(&button).is_err());
+    }
+
+    #[test]
+    fn converts_standalone_thumbnails_to_media_galleries() {
+        let mut settings = parse_stored_settings(
+            r#"{"blocks":[{"kind":"thumbnail","url":"https://example.com/a.png","spoiler":true}]}"#,
+        );
+        settings.migrate_legacy_blocks();
+
+        let EmbedBlock::MediaGallery { items } = &settings.blocks[0] else {
+            panic!("expected a migrated Media Gallery");
+        };
+        assert_eq!(items[0].url, "https://example.com/a.png");
+        assert!(items[0].spoiler);
+        assert_eq!(validate_settings(&settings), Ok(()));
+    }
+
+    #[test]
+    fn splits_legacy_buttons_into_valid_action_rows() {
+        let mut settings = EmbedSettings {
+            buttons: (0..6)
+                .map(|index| EmbedButton {
+                    label: format!("Button {index}"),
+                    url: "https://example.com".into(),
+                    ..EmbedButton::default()
+                })
+                .collect(),
+            ..EmbedSettings::default()
+        };
+        settings.migrate_legacy_blocks();
+
+        let row_sizes: Vec<_> = settings
+            .blocks
+            .iter()
+            .map(|block| match block {
+                EmbedBlock::ActionRow { buttons } => buttons.len(),
+                _ => panic!("expected only Action Rows"),
+            })
+            .collect();
+        assert_eq!(row_sizes, [5, 1]);
+        assert_eq!(validate_settings(&settings), Ok(()));
+    }
+
+    #[test]
+    fn keeps_readable_parts_of_a_damaged_configuration() {
+        let settings = parse_stored_settings(
+            r#"{"title":"Mine","accent_color":"blue","blocks":[{"kind":"file"},{"kind":"text_display","content":"Kept"}]}"#,
+        );
+        assert_eq!(settings.title, "Mine");
+        assert_eq!(settings.accent_color, 0x5865F2);
+        assert_eq!(settings.blocks.len(), 1);
+        assert!(
+            matches!(&settings.blocks[0], EmbedBlock::TextDisplay { content } if content == "Kept")
+        );
+
+        assert_eq!(parse_stored_settings("not json").title, "Calagopus Panel");
+    }
+
+    #[test]
+    fn omits_an_invalid_payload_but_keeps_open_graph_tags() {
+        let document = "<head><meta content=\"Old\" id=\"meta-og-title\"/></head><body></body>";
+        let settings = EmbedSettings {
+            title: "Mine".into(),
+            blocks: vec![EmbedBlock::ActionRow { buttons: vec![] }],
+            ..EmbedSettings::default()
+        };
+
+        let invalid = render_document(document, Some("nonce123"), Some(&settings));
+        assert!(!invalid.contains("discord:component-embed"));
+        assert!(invalid.contains("content=\"Mine\""));
+        assert!(invalid.contains("content=\"nonce123\""));
+
+        let unavailable = render_document(document, Some("nonce123"), None);
+        assert!(unavailable.contains("content=\"Old\""));
+        assert!(unavailable.contains("content=\"nonce123\""));
+    }
+
+    #[test]
+    fn validates_urls() {
+        for url in [
+            "https://example.com",
+            "HTTP://example.com/a?b#c",
+            "https://user@example.com:8443/",
+            "https://[::1]/",
+        ] {
+            assert!(is_http_url(url, 512), "{url} should be accepted");
+        }
+        for url in [
+            "https://",
+            "https:///path",
+            "https://?query",
+            "https://user@",
+            "https://:443",
+            "ftp://example.com",
+            "example.com",
+            "https://exa mple.com",
+        ] {
+            assert!(!is_http_url(url, 512), "{url} should be rejected");
+        }
+
+        let long_url = format!("https://example.com/{}", "a".repeat(600));
+        assert!(is_http_url(&long_url, MAX_MEDIA_URL_CHARS));
+        let button = EmbedButton {
+            label: "Open".into(),
+            url: long_url,
+            ..EmbedButton::default()
+        };
+        assert!(render_button(&button).is_err());
+    }
+
+    #[test]
+    fn distinguishes_emoji_from_text() {
+        for emoji in ["🚀", "❤️", "👍🏽", "👩‍💻", "🏳️‍🌈", "🇺🇸", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "1️⃣", "⭐", "©️"]
+        {
+            assert!(is_unicode_emoji(emoji), "{emoji} should be accepted");
+        }
+        for text in [
+            "hello world",
+            "a",
+            "1",
+            "🚀🚀",
+            "🚀 go",
+            "é",
+            "",
+            "\u{200D}",
+        ] {
+            assert!(!is_unicode_emoji(text), "{text:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn requires_unique_component_ids() {
+        let button = |id| EmbedButton {
+            label: "Open".into(),
+            url: "https://example.com".into(),
+            id: Some(id),
+            ..EmbedButton::default()
+        };
+        let with_ids = |row_id, accessory_id| EmbedSettings {
+            blocks: vec![
+                EmbedBlock::ActionRow {
+                    buttons: vec![button(row_id)],
+                },
+                EmbedBlock::Section {
+                    texts: vec!["Text".into()],
+                    content: String::new(),
+                    accessory: Some(SectionAccessory::Button {
+                        button: button(accessory_id),
+                    }),
+                },
+            ],
+            ..EmbedSettings::default()
+        };
+
+        assert!(validate_settings(&with_ids(5, 5)).is_err());
+        assert_eq!(validate_settings(&with_ids(5, 6)), Ok(()));
+        assert_eq!(validate_settings(&with_ids(0, 0)), Ok(()));
+    }
+
+    #[test]
+    fn reduces_markdown_to_plain_text() {
+        for (markdown, plain) in [
+            ("## Hi **there**", "Hi there"),
+            ("***Loud*** and *soft* and _soft_", "Loud and soft and soft"),
+            (
+                "__under__ ~~gone~~ ||secret|| `a*b*c`",
+                "under gone secret a*b*c",
+            ),
+            ("[**Docs**](https://example.com/a_b_c) now", "Docs now"),
+            ("my_server_name 2 * 3 * 4", "my_server_name 2 * 3 * 4"),
+            (
+                "https://example.com/__x__/*y*",
+                "https://example.com/__x__/*y*",
+            ),
+            ("<:rocket:123> \\*literal\\*", ":rocket: *literal*"),
+            ("-# small\n> quote\n- item", "small\nquote\n- item"),
+            ("```rust\nlet x = 1;\n```", "let x = 1;"),
+            ("** open", "** open"),
+            ("🚀 *é*", "🚀 é"),
+        ] {
+            assert_eq!(markdown_to_plain_text(markdown), plain);
+        }
+    }
+
+    #[test]
+    fn open_graph_image_skips_videos_and_spoilers() {
+        let item = |url: &str, spoiler| MediaGalleryItem {
+            url: url.into(),
+            spoiler,
+            ..MediaGalleryItem::default()
+        };
+        let mut settings = EmbedSettings {
+            blocks: vec![EmbedBlock::MediaGallery {
+                items: vec![
+                    item("https://example.com/clip.MP4?x=1", false),
+                    item("https://example.com/hidden.png", true),
+                ],
+            }],
+            ..EmbedSettings::default()
+        };
+        assert_eq!(preview_image_url(&settings), None);
+
+        settings.blocks.push(EmbedBlock::MediaGallery {
+            items: vec![item("https://example.com/shown.png", false)],
+        });
+        assert_eq!(
+            preview_image_url(&settings),
+            Some("https://example.com/shown.png")
+        );
     }
 }
