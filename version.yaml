@@ -1,5 +1,5 @@
 run: true
-version: '1.0-alpha.9'
+version: '1.0-alpha.10'
 description: |
   **Fixes**
   - A failed settings load can no longer overwrite your saved embed
