@@ -12,7 +12,7 @@ use shared::{
             SettingsSerializer,
         },
     },
-    models::user::GetPermissionManager,
+    models::{admin_activity::GetAdminActivityLogger, user::GetPermissionManager},
     response::{ApiResponse, ApiResponseResult},
 };
 use std::{collections::HashSet, sync::Arc};
@@ -390,6 +390,7 @@ async fn get_settings(state: GetState, permissions: GetPermissionManager) -> Api
 async fn update_settings(
     state: GetState,
     permissions: GetPermissionManager,
+    activity_logger: GetAdminActivityLogger,
     Json(mut settings): Json<EmbedSettings>,
 ) -> ApiResponseResult {
     permissions.has_admin_permission("extensions.manage")?;
@@ -399,6 +400,10 @@ async fn update_settings(
     let mut current = state.settings.get_mut().await?;
     *current.get_mut_extension_settings::<EmbedSettings>(PACKAGE_NAME)? = settings.clone();
     current.save().await?;
+
+    activity_logger
+        .log("discord-component-embeds:settings.update", json!(settings))
+        .await;
 
     ApiResponse::new_serialized(settings).ok()
 }

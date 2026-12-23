@@ -10,6 +10,6 @@ The root route is exclusive: another extension that also registers `/` will conf
 
 The repository root is the extension archive root. Package `Metadata.toml`, `LICENSE`, `backend/`, and `frontend/` into a `.c7s.zip` archive with those paths at the archive root, then install it through the Calagopus extension manager. The target panel must satisfy the version requirement in `Metadata.toml` and support extension management.
 
-On pushes to `main`, the GitHub Actions release workflow increments the version, builds the archive with the matching backend crate version, commits the new `version.yaml`, and attaches the `.c7s.zip` package to the GitHub release. Prerelease versions such as `1.0-alpha.2` are normalized to Cargo's `1.0.0-alpha.2` inside the crate manifest.
+On pushes to `main`, the GitHub Actions release workflow compiles and tests the extension in the oldest supported panel, increments the version, builds the archive with the matching backend crate version, commits the new `version.yaml`, and attaches the `.c7s.zip` package to the GitHub release. Prerelease versions such as `1.0-alpha.2` are normalized to Cargo's `1.0.0-alpha.2` inside the crate manifest.
 
 The payload follows Discord's Component Embed structure, is escaped for safe inline JSON, and is checked against Discord's 3,000-byte limit. If a saved configuration is invalid, the payload is left out and Discord uses the Open Graph tags, which carry the title and description without Markdown. Image and button URLs must be absolute HTTP or HTTPS URLs of at most 2,048 and 512 characters.

@@ -215,9 +215,39 @@ function PreviewBlock({ block }: { block: EmbedBlock }) {
   }
 }
 
+function toHex(color: number) {
+  return `#${color.toString(16).padStart(6, '0')}`;
+}
+
+/** Reads `#rrggbb` or the short `#rgb`, with or without `#`. Anything else is `null`. */
+function parseHex(text: string): number | null {
+  const digits = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(text.trim())?.[1];
+  if (!digits) return null;
+  return Number.parseInt(digits.length === 3 ? digits.replace(/./g, '$&$&') : digits, 16);
+}
+
+function AccentColorInput({ value, onChange }: { value: number; onChange: (value: number) => void }) {
+  // What is being typed, until it is a complete color or the field is left.
+  const [draft, setDraft] = useState<string | null>(null);
+
+  return (
+    <ColorInput
+      label='Accent color'
+      format='hex'
+      value={draft ?? toHex(value)}
+      onChange={(text) => {
+        const color = parseHex(text);
+        if (color !== null) onChange(color);
+        setDraft(color !== null && toHex(color) === text.toLowerCase() ? null : text);
+      }}
+      onBlur={() => setDraft(null)}
+    />
+  );
+}
+
 function DiscordPreview({ settings }: { settings: EmbedSettings }) {
   const [revealed, setRevealed] = useState(false);
-  const accent = `#${settings.accent_color.toString(16).padStart(6, '0')}`;
+  const accent = toHex(settings.accent_color);
 
   return (
     <Paper className='discord-preview-shell' p='md' radius='sm'>
@@ -674,11 +704,9 @@ export default function DiscordEmbedBuilder() {
                 onChange={(event) => setSettings({ ...settings, description: event.currentTarget.value })}
               />
               <SimpleGrid cols={{ base: 1, sm: 2 }} spacing='sm'>
-                <ColorInput
-                  label='Accent color'
-                  format='hex'
-                  value={`#${settings.accent_color.toString(16).padStart(6, '0')}`}
-                  onChange={(value) => setSettings({ ...settings, accent_color: Number.parseInt(value.replace('#', ''), 16) & 0xffffff })}
+                <AccentColorInput
+                  value={settings.accent_color}
+                  onChange={(accent_color) => setSettings((current) => ({ ...current, accent_color }))}
                 />
                 <TextInput
                   label='Title thumbnail URL (optional)'

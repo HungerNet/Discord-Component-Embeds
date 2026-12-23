@@ -1,13 +1,5 @@
 run: true
 version: '1.0-alpha.10'
 description: |
-  **Fixes**
-  - A failed settings load can no longer overwrite your saved embed
-  - Standalone Thumbnails, which Discord only accepts inside a Section, are converted to Media Galleries
-  - Stricter checks for emoji, URLs, and component IDs
-  - Older and partly damaged configurations load again
-  - Link previews outside Discord use plain text and skip videos and spoilers
-  - More accurate live preview
-
-  **New**
-  - Spoiler switch for Media Gallery items
+  - Changes to the embed are written to the panel's admin activity log
+  - Accent color: short colors such as `#fff` work, and typing a color no longer changes it halfway
