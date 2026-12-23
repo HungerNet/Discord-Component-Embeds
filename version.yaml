@@ -1,5 +1,5 @@
 run: true
-version: '1.0-alpha.10'
+version: '1.0-alpha.11'
 description: |
   - Changes to the embed are written to the panel's admin activity log
   - Accent color: short colors such as `#fff` work, and typing a color no longer changes it halfway
